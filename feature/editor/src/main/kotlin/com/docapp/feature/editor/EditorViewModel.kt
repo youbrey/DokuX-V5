@@ -89,8 +89,9 @@ class EditorViewModel(initialDocument: Document) : ViewModel() {
     }
 
     fun insertParagraphAfter(index: Int) {
-        apply(InsertParagraphCommand(SECTION, index, Paragraph(id = "p_${System.nanoTime()}", runs = listOf(TextRun(text = "")))))
-        _focusedParagraph.value = index + 1
+        val safeIndex = clampParagraphIndex(index)
+        apply(InsertParagraphCommand(SECTION, safeIndex, Paragraph(id = "p_${System.nanoTime()}", runs = listOf(TextRun(text = "")))))
+        _focusedParagraph.value = safeIndex + 1
     }
 
     /**
@@ -358,23 +359,35 @@ class EditorViewModel(initialDocument: Document) : ViewModel() {
         ApplyParagraphStyleCommand(SECTION, paragraphIndex) { it.copy(listInfo = listInfo) }
     )
 
+    /** Klem index paragraf ke rentang valid — mencegah crash IndexOutOfBounds saat
+     * focusedIndex basi (mis. dokumen berubah dari sumber lain sebelum toolbar action jalan). */
+    private fun clampParagraphIndex(index: Int): Int {
+        val size = _document.value.sections[SECTION].paragraphs.size
+        return index.coerceIn(0, (size - 1).coerceAtLeast(0))
+    }
+
     fun insertPageBreak(paragraphIndex: Int) =
-        apply(InsertInlineObjectCommand(SECTION, paragraphIndex, InlineObject.PageBreak))
+        apply(InsertInlineObjectCommand(SECTION, clampParagraphIndex(paragraphIndex), InlineObject.PageBreak))
 
     fun insertImage(paragraphIndex: Int, path: String, wMm: Float = 100f, hMm: Float = 75f) =
-        apply(InsertInlineObjectCommand(SECTION, paragraphIndex, InlineObject.Image(path, wMm, hMm)))
+        apply(InsertInlineObjectCommand(SECTION, clampParagraphIndex(paragraphIndex), InlineObject.Image(path, wMm, hMm)))
 
     fun insertTable(paragraphIndex: Int, rows: Int, cols: Int) {
-        val data = List(rows) { List(cols) { "" } }
-        val widths = List(cols) { 40f }
-        apply(InsertInlineObjectCommand(SECTION, paragraphIndex, InlineObject.Table(data, widths)))
+        // Bug lama: rows/cols 0 atau negatif (input kosong/salah ketik) menghasilkan tabel
+        // kosong tanpa baris/kolom sama sekali — terlihat seperti "insert tabel tidak berfungsi"
+        // padahal command berhasil, hanya tabelnya 0x0 sehingga tidak ada yang dirender.
+        val safeRows = rows.coerceIn(1, 20)
+        val safeCols = cols.coerceIn(1, 10)
+        val data = List(safeRows) { List(safeCols) { "" } }
+        val widths = List(safeCols) { 40f }
+        apply(InsertInlineObjectCommand(SECTION, clampParagraphIndex(paragraphIndex), InlineObject.Table(data, widths)))
     }
 
     fun insertShape(paragraphIndex: Int, kind: ShapeKind) =
-        apply(InsertInlineObjectCommand(SECTION, paragraphIndex, InlineObject.Shape(kind)))
+        apply(InsertInlineObjectCommand(SECTION, clampParagraphIndex(paragraphIndex), InlineObject.Shape(kind)))
 
     fun insertHyperlink(paragraphIndex: Int, text: String, url: String) =
-        apply(InsertInlineObjectCommand(SECTION, paragraphIndex, InlineObject.Hyperlink(text, url)))
+        apply(InsertInlineObjectCommand(SECTION, clampParagraphIndex(paragraphIndex), InlineObject.Hyperlink(text, url)))
 
     fun setPageSetup(setup: PageSetup) = apply(SetPageSetupCommand(setup))
 

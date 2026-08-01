@@ -748,7 +748,6 @@ fun EditorScreen(
                 focusedIndex = focusedIndex,
                 onFocusParagraph = viewModel::setFocusedParagraph,
                 onSelectionChanged = viewModel::setSelection,
-                onSectionTextChanged = viewModel::onSectionTextChanged,
                 onColumnTextChanged = viewModel::onColumnTextChanged,
                 onCellTextChanged = viewModel::onTableCellChanged
             )
@@ -796,102 +795,114 @@ private fun DocumentCanvasPaper(
     focusedIndex: Int,
     onFocusParagraph: (Int) -> Unit,
     onSelectionChanged: (Int, Int) -> Unit,
-    onSectionTextChanged: (String) -> Unit,
     onColumnTextChanged: (Int, Int, String) -> Unit,
     onCellTextChanged: (Int, Int, Int, Int, String) -> Unit
 ) {
     val setup = document.pageSetup
-    // Aspect ratio kertas mengikuti ukuran & orientasi asli — bug lama: canvas selalu fillMaxSize
-    // tanpa peduli pageSetup, sehingga ganti ukuran/orientasi kertas tidak terlihat efeknya.
     val aspect = if (setup.orientation == Orientation.PORTRAIT) setup.widthMm / setup.heightMm else setup.heightMm / setup.widthMm
     val marginTopDp = (setup.margin.topMm * 3.78f).dp
     val marginBottomDp = (setup.margin.bottomMm * 3.78f).dp
     val marginLeftDp = (setup.margin.leftMm * 3.78f).dp
     val marginRightDp = (setup.margin.rightMm * 3.78f).dp
 
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        // Tinggi minimum mengikuti rasio kertas, tapi TIDAK dipaksa/clip — dokumen panjang boleh
-        // tumbuh melebihi satu "halaman visual" dan tetap bisa discroll (lihat verticalScroll di caller).
-        val minHeightDp = (maxWidth.value / aspect).dp
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
-            modifier = Modifier.fillMaxWidth().heightIn(min = minHeightDp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .padding(top = marginTopDp, bottom = marginBottomDp, start = marginLeftDp, end = marginRightDp)
-                    .fillMaxWidth()
-            ) {
-                Text(
-                    text = document.title.ifBlank { "test.docx" },
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = Color(0xFF6B7280)
-                )
-                setup.pageNumber?.takeIf { it.position.name.startsWith("HEADER") }?.let {
-                    Text("${it.startAt}", fontSize = 11.sp, color = Color(0xFF9CA3AF),
-                        textAlign = when { it.position.name.endsWith("LEFT") -> TextAlign.Left; it.position.name.endsWith("RIGHT") -> TextAlign.Right; else -> TextAlign.Center },
-                        modifier = Modifier.fillMaxWidth())
-                }
+    val section = document.sections.firstOrNull()
 
-                Spacer(modifier = Modifier.height(6.dp))
-                HorizontalDivider(color = Color(0xFFE5E7EB))
-                Spacer(modifier = Modifier.height(16.dp))
+    // BUG UTAMA (fixed): dulu HANYA ADA SATU Card untuk seluruh dokumen — "Halaman Kosong"/
+    // page-break cuma menyisipkan HorizontalDivider di dalam Card yang sama, jadi tampak
+    // seperti jeda paragraf biasa, BUKAN halaman baru. Sekarang paragraf dipecah jadi
+    // kelompok-per-halaman di titik InlineObject.PageBreak, dan tiap kelompok dirender sebagai
+    // Card terpisah — halaman ke-2, ke-3, dst benar-benar muncul sebagai kartu baru di bawahnya.
+    // Ini juga membuat efek orientasi/ukuran kertas benar-benar terlihat per halaman (dulu
+    // aspect ratio cuma jadi heightIn(min=..) di SATU kartu elastis yang gampang ketutup oleh
+    // tinggi konten asli, jadi terasa "tidak berfungsi").
+    val pageGroups: List<Pair<Int, List<Paragraph>>> = remember(section?.paragraphs) {
+        val groups = mutableListOf<MutableList<Paragraph>>(mutableListOf())
+        section?.paragraphs?.forEach { p ->
+            groups.last().add(p)
+            if (p.inlineObjects.any { it is InlineObject.PageBreak }) groups.add(mutableListOf())
+        }
+        var offset = 0
+        groups.map { g -> (offset).also { offset += g.size } to g }
+    }
 
-                val section = document.sections.firstOrNull()
-                if (section != null) {
-                    if (setup.columns > 1) {
-                        // Migrasi dari fallback ParagraphEditor (per-paragraf, engine lama) ke
-                        // SectionTextEditor per kolom: tiap kolom tetap satu buffer teks
-                        // berkelanjutan (native cursor/backspace/enter), hanya scope-nya dibatasi
-                        // ke rentang paragraf kolom tsb. paragraphIndexOffset menjaga pemetaan balik
-                        // ke index global tetap benar untuk focus/format/inline object.
-                        val chunkSize = (section.paragraphs.size / setup.columns).coerceAtLeast(1)
-                        var startIdx = 0
-                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            repeat(setup.columns) { colIdx ->
-                                val isLast = colIdx == setup.columns - 1
-                                val endIdx = if (isLast) section.paragraphs.size else (startIdx + chunkSize).coerceAtMost(section.paragraphs.size)
-                                val chunk = section.paragraphs.subList(startIdx, endIdx.coerceAtLeast(startIdx))
-                                val offset = startIdx
-                                Column(modifier = Modifier.weight(1f)) {
-                                    if (chunk.isNotEmpty()) {
-                                        SectionTextEditor(
-                                            paragraphs = chunk,
-                                            paragraphIndexOffset = offset,
-                                            onTextChanged = { text -> onColumnTextChanged(offset, endIdx, text) },
-                                            onFocusParagraph = onFocusParagraph,
-                                            onSelectionChanged = onSelectionChanged,
-                                            onCellTextChanged = onCellTextChanged
-                                        )
-                                    }
-                                }
-                                startIdx = endIdx
-                            }
-                        }
-                    } else {
-                        // Engine dokumen tunggal: SATU buffer teks berkelanjutan (bukan satu
-                        // BasicTextField per paragraf) — cursor/backspace/enter jadi murni native.
-                        SectionTextEditor(
-                            paragraphs = section.paragraphs,
-                            paragraphIndexOffset = 0,
-                            onTextChanged = onSectionTextChanged,
-                            onFocusParagraph = onFocusParagraph,
-                            onSelectionChanged = onSelectionChanged,
-                            onCellTextChanged = onCellTextChanged
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        pageGroups.forEachIndexed { pageIdx, (offset, pageParagraphs) ->
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val minHeightDp = (maxWidth.value / aspect).dp
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = minHeightDp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .padding(top = marginTopDp, bottom = marginBottomDp, start = marginLeftDp, end = marginRightDp)
+                            .fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (pageIdx == 0) document.title.ifBlank { "test.docx" } else "Halaman ${pageIdx + 1}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF6B7280)
                         )
-                    }
-                }
+                        setup.pageNumber?.takeIf { it.position.name.startsWith("HEADER") }?.let {
+                            Text("${it.startAt + pageIdx}", fontSize = 11.sp, color = Color(0xFF9CA3AF),
+                                textAlign = when { it.position.name.endsWith("LEFT") -> TextAlign.Left; it.position.name.endsWith("RIGHT") -> TextAlign.Right; else -> TextAlign.Center },
+                                modifier = Modifier.fillMaxWidth())
+                        }
 
-                setup.pageNumber?.takeIf { it.position.name.startsWith("FOOTER") }?.let {
-                    Spacer(modifier = Modifier.height(16.dp))
-                    HorizontalDivider(color = Color(0xFFE5E7EB))
-                    Text("${it.startAt}", fontSize = 11.sp, color = Color(0xFF9CA3AF),
-                        textAlign = when { it.position.name.endsWith("LEFT") -> TextAlign.Left; it.position.name.endsWith("RIGHT") -> TextAlign.Right; else -> TextAlign.Center },
-                        modifier = Modifier.fillMaxWidth())
+                        Spacer(modifier = Modifier.height(6.dp))
+                        HorizontalDivider(color = Color(0xFFE5E7EB))
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        if (setup.columns > 1) {
+                            // Kolom majemuk diterapkan per halaman (bukan lintas seluruh dokumen),
+                            // konsisten dengan cara Word membagi kolom per halaman.
+                            val chunkSize = (pageParagraphs.size / setup.columns).coerceAtLeast(1)
+                            var startIdx = offset
+                            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                repeat(setup.columns) { colIdx ->
+                                    val isLast = colIdx == setup.columns - 1
+                                    val pageEnd = offset + pageParagraphs.size
+                                    val endIdx = if (isLast) pageEnd else (startIdx + chunkSize).coerceAtMost(pageEnd)
+                                    val chunk = (section?.paragraphs ?: emptyList()).subList(startIdx.coerceAtMost(endIdx), endIdx.coerceAtLeast(startIdx))
+                                    val colOffset = startIdx
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        if (chunk.isNotEmpty()) {
+                                            SectionTextEditor(
+                                                paragraphs = chunk,
+                                                paragraphIndexOffset = colOffset,
+                                                onTextChanged = { text -> onColumnTextChanged(colOffset, endIdx, text) },
+                                                onFocusParagraph = onFocusParagraph,
+                                                onSelectionChanged = onSelectionChanged,
+                                                onCellTextChanged = onCellTextChanged
+                                            )
+                                        }
+                                    }
+                                    startIdx = endIdx
+                                }
+                            }
+                        } else {
+                            SectionTextEditor(
+                                paragraphs = pageParagraphs,
+                                paragraphIndexOffset = offset,
+                                onTextChanged = { text -> onColumnTextChanged(offset, offset + pageParagraphs.size, text) },
+                                onFocusParagraph = onFocusParagraph,
+                                onSelectionChanged = onSelectionChanged,
+                                onCellTextChanged = onCellTextChanged
+                            )
+                        }
+
+                        setup.pageNumber?.takeIf { it.position.name.startsWith("FOOTER") }?.let {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            HorizontalDivider(color = Color(0xFFE5E7EB))
+                            Text("${it.startAt + pageIdx}", fontSize = 11.sp, color = Color(0xFF9CA3AF),
+                                textAlign = when { it.position.name.endsWith("LEFT") -> TextAlign.Left; it.position.name.endsWith("RIGHT") -> TextAlign.Right; else -> TextAlign.Center },
+                                modifier = Modifier.fillMaxWidth())
+                        }
+                    }
                 }
             }
         }
